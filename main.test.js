@@ -1,0 +1,734 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+
+// A CM test double supplies explicit native ranges, independent of the outline under test.
+class Doc {
+  constructor(text) {
+    this.text = text;
+    this.length = text.length;
+    let from = 0;
+    this.rows = text.split("\n").map((text, i) => {
+      const line = { text, from, to: from + text.length, number: i + 1 };
+      from = line.to + 1;
+      return line;
+    });
+    this.lines = this.rows.length;
+  }
+  line(n) { return this.rows[n - 1]; }
+  lineAt(pos) { return this.rows.find(line => pos <= line.to); }
+}
+
+const effect = () => ({ of(value) { return { value, is: type => type === this }; } });
+const language = {
+  foldEffect: effect(), unfoldEffect: effect(),
+  foldedRanges: state => state.folds,
+  foldable(state, from, to) {
+    const line = state.doc.lineAt(from);
+    assert.equal(from, line.from);
+    assert.equal(to, line.to);
+    state.queries.push(line.number);
+    const end = state.doc.line(state.ends[line.number]);
+    return end ? { from: to, to: end.to } : null;
+  }
+};
+function rangeSet(ranges) {
+  return { ranges, between(a, b, visit) {
+    for (const { from, to } of ranges) if (from <= b && to >= a) visit(from, to);
+  } };
+}
+const cursor = head => ({ head, from: head, to: head, empty: true });
+const selection = ranges => ({ ranges, main: ranges[0] });
+const modules = {
+  "@codemirror/state": {
+    Annotation: { define: effect }, EditorSelection: { create: selection, single: pos => selection([cursor(pos)]) }, Prec: { highest: x => x },
+    countColumn: (s, tabSize) => s.replace(/\t/g, " ".repeat(tabSize)).length
+  },
+  "@codemirror/view": { ViewPlugin: { define: f => f }, EditorView: { domEventHandlers: h => h } },
+  "@codemirror/language": language,
+  obsidian: {
+    Plugin: class {}, PluginSettingTab: class {}, MarkdownView: class {}, editorInfoField: Symbol(),
+    debounce(fn, ms, reset) {
+      assert.equal(reset, true);
+      let timer;
+      function save() { clearTimeout(timer); timer = setTimeout(save.run, ms); }
+      save.run = () => { if (timer) { clearTimeout(timer); timer = null; fn(); } };
+      return save;
+    }
+  }
+};
+const source = readFileSync(`${__dirname}/main.js`, "utf8");
+const load = new Function("require", "module", `${source}\nreturn { previousSibling, outline, eligible, Plugin: module.exports };`);
+const { previousSibling, outline: paths, eligible, Plugin } = load(id => modules[id], {});
+
+function outline(text) {
+  const doc = new Doc(text);
+  return (a, b) => previousSibling({ doc, tabSize: 4 }, doc.line(a), doc.line(b))?.line.number;
+}
+
+test("headings own their body and deeper ranks, including mixed list paths", () => {
+  const sibling = outline("# A\n## B\n- Item\n    child\n- Peer\n### C\n#### D\n##### E\n###### F\n###### G\n## H\n# I");
+  assert.equal(sibling(9, 10), 9);
+  assert.equal(sibling(10, 11), 2);
+  assert.equal(sibling(4, 5), 3);
+  assert.equal(sibling(12, 4), 12);
+  assert.equal(sibling(4, 2), undefined);
+  assert.equal(sibling(2, 4), undefined);
+  assert.equal(sibling(4, 6), undefined);
+  assert.equal(outline("# A\n### B\n## C")(2, 3), undefined);
+});
+
+test("unordered, ordered, task and tab-indented plain text use column depth", () => {
+  const sibling = outline("parent\n  - [x] done\n    1. child\n    2) peer\n  * next\n  + [ ] todo\nother\n\tone\n\t\tinside\n    two");
+  assert.equal(sibling(3, 4), 3);
+  assert.equal(sibling(4, 5), 2);
+  assert.equal(sibling(5, 6), 5);
+  assert.equal(sibling(4, 8), 1);
+  assert.equal(sibling(9, 10), 8);
+  assert.equal(outline("root\n  A\n B")(2, 3), undefined);
+});
+
+test("YAML, backtick/tilde fences and shorter nested fence markers do not create hierarchy", () => {
+  const sibling = outline("---\n# YAML\n---\n# A\n- item\n````js\n```\n# noise\n````\n   ~~~\n- fake\n   ~~~~\n  inside\n- peer\n# B");
+  for (const n of [1, 2, 3, 6, 7, 8, 9, 10, 11, 12]) assert.equal(sibling(n, 15), undefined);
+  assert.equal(sibling(13, 14), 5);
+  assert.equal(sibling(13, 15), 4);
+  assert.equal(outline("# A\n```\n# B")(1, 3), undefined);
+});
+
+test("heading depth counts actual parents, not the first rank or skipped ranks", () => {
+  for (const [text, depths] of [
+    ["## A\n### B\n#### C", [1, 2, 3]],
+    ["# A\n### B", [1, 2]],
+    ["#### A\n###### B", [1, 2]],
+    ["### A\n## B\n### C", [1, 1, 2]]
+  ]) {
+    const blocks = Array.from(paths({ doc: new Doc(text), tabSize: 4 }), stack => stack.at(-1));
+    for (const mode of ["absolute", "relative"]) {
+      assert.deepEqual(blocks.map(b => b[mode]), depths);
+      for (const n of [0, 2]) {
+        const rules = { headings: { enabled: true, mode, n } };
+        assert.deepEqual(blocks.map(b => eligible(b, rules)), depths.map(depth => depth > n));
+      }
+    }
+  }
+});
+
+test("mixed syntax depths, consecutive relative levels, and strict depth > n", () => {
+  const doc = new Doc("# H1\n## H2\n### Heading\n- bullet\n  1. xxx\n    a. example\n    1) another\n      + [x] done\n        plain\n          text\n#### Subheading");
+  const blocks = Array.from(paths({ doc, tabSize: 4 }), path => path.at(-1));
+  assert.deepEqual(blocks.map(b => [b.kind, b.absolute, b.relative]), [
+    ["headings", 1, 1], ["headings", 2, 2], ["headings", 3, 3],
+    ["bullets", 4, 1], ["numbers", 5, 1], ["numbers", 6, 2],
+    ["numbers", 6, 2], ["bullets", 7, 1], ["indents", 8, 1], ["indents", 9, 2], ["headings", 4, 4]
+  ]);
+  const short = new Doc("### Heading\n- bullet\n  1. xxx");
+  assert.deepEqual(Array.from(paths({ doc: short, tabSize: 4 }), stack => {
+    const { absolute, relative } = stack.at(-1);
+    return [absolute, relative];
+  }), [[1, 1], [2, 1], [3, 1]]);
+  for (const [mode, depth] of [["relative", 1], ["absolute", 5]]) {
+    const allowed = (n, enabled = true) => eligible(blocks[4], { numbers: { enabled, mode, n } });
+    assert.equal(allowed(depth - 1), true);
+    assert.equal(allowed(depth), false);
+    assert.equal(allowed(depth + 1), false);
+    assert.equal(allowed(0, false), false);
+  }
+});
+
+async function setup(t, data, existing = []) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const commands = {}, events = {}, saved = [];
+  const plugin = new Plugin();
+  let active, create, handlers;
+  const workspace = {
+    getLeavesOfType: () => existing, getActiveViewOfType: () => active,
+    on(name, fn) { events[name] = fn; }
+  };
+  Object.assign(plugin, {
+    app: { workspace }, loadData: async () => data, saveData: async value => saved.push(value),
+    addCommand(command) { commands[command.id] = command; },
+    registerEditorExtension(ext) { [create, handlers] = ext; },
+    registerEvent() {}, addSettingTab() {}
+  });
+  await plugin.onload();
+  const tick = ms => t.mock.timers.tick(ms);
+  function open(text, ends, { path = "note.md", initial = [], at = 1, owner = {} } = {}) {
+    active = owner;
+    owner.file ??= { path };
+    const doc = new Doc(text);
+    const native = n => ({ from: doc.line(n).to, to: doc.line(ends[n]).to });
+    const state = {
+      doc, ends, queries: [], field: () => owner, tabSize: 4,
+      folds: rangeSet(initial.map(native)), selection: selection([cursor(doc.line(at).from)])
+    };
+    const transactions = [];
+    let updating = false;
+    const view = owner.editor?.cm || {};
+    owner.editor = { cm: view };
+    Object.assign(view, {
+      state, plugin: () => session,
+      lineBlockAt(pos) {
+        const range = view.state.folds.ranges.find(r => r.to === pos);
+        return view.state.doc.lineAt(range?.from ?? pos);
+      },
+      moveVertically(range, down) {
+        const d = view.state.doc, row = d.lineAt(range.head).number;
+        return cursor(d.line(row + (down ? 1 : -1))?.from ?? range.head);
+      },
+      moveByChar(range, right) { return cursor(range.head + (right ? 1 : -1)); },
+      dispatch(spec) {
+        assert.ok(!updating, "must not dispatch synchronously during a view update");
+        transactions.push(spec);
+        const startState = view.state;
+        const { effects = [], changes, annotations } = spec;
+        const { from, insert } = changes || {};
+        const mapPos = (pos, assoc) => changes && (pos > from || (pos === from && assoc > 0)) ? pos + insert.length : pos;
+        const text = startState.doc.text;
+        const newDoc = changes ? new Doc(text.slice(0, from) + insert + text.slice(from)) : startState.doc;
+        let ranges = startState.folds.ranges;
+        if (changes && ranges.length) ranges = ranges.map(r => ({ from: mapPos(r.from, 1), to: mapPos(r.to, -1) }));
+        for (const e of effects) {
+          if (e.is(language.foldEffect)) ranges = [...ranges, e.value];
+          if (e.is(language.unfoldEffect)) ranges = ranges.filter(r => r.from !== e.value.from || r.to !== e.value.to);
+        }
+        view.state = { ...startState, doc: newDoc, selection: spec.selection || startState.selection,
+          folds: ranges === startState.folds.ranges ? startState.folds : rangeSet(ranges) };
+        const tr = {
+          startState, docChanged: !!changes, newDoc, effects,
+          changes: { mapPos, touchesRange: (a, b) => from >= a && from <= b },
+          annotation: type => annotations?.is(type) ? annotations.value : undefined,
+          isUserEvent: type => spec.userEvent === type || !!spec.userEvent?.startsWith(`${type}.`)
+        };
+        updating = true;
+        session.update({ state: view.state, startState, transactions: [tr], docChanged: !!changes, selectionSet: !!spec.selection });
+        updating = false;
+      }
+    });
+    const session = create(view);
+    function move(pos) { view.dispatch({ selection: selection([cursor(pos)]) }); }
+    function insert(pos, text) {
+      view.dispatch({ changes: { from: pos, insert: text }, selection: selection([cursor(pos + text.length)]), userEvent: "input.type" });
+    }
+    const line = n => view.state.doc.line(n);
+    return {
+      view, line, transactions, owner, session, move, insert,
+      edit: (n, text) => insert(line(n).to, text),
+      folded: () => view.state.folds.ranges.map(r => view.state.doc.lineAt(r.from).number).sort((a, b) => a - b),
+      manual(n, fold) {
+        const value = { from: line(n).to, to: line(ends[n]).to };
+        view.dispatch({ effects: [(fold ? language.foldEffect : language.unfoldEffect).of(value)] });
+      },
+      arrow(key, props = {}) {
+        let prevented = false;
+        const handled = handlers.keydown({ key, ...props, preventDefault() { prevented = true; } }, view);
+        assert.equal(prevented, handled);
+        if (!handled) {
+          const pos = view.state.selection.main;
+          const next = /Up|Down/.test(key) ? view.moveVertically(pos, key === "ArrowDown") : view.moveByChar(pos, key === "ArrowRight");
+          move(next.head);
+        }
+        handlers.keyup({ key }, view);
+        return handled;
+      }
+    };
+  }
+  return { plugin, open, tick, saved, events, commands };
+}
+
+const expanded = { settings: { onOpen: "expanded" } };
+const requirements = "# User requirement vs System requirement\n- UR\n- SR\n  - latency\n  - reliability";
+
+test("edit inside SR, press Enter, create Refinement: fold SR, not its heading", async t => {
+  const { open, tick } = await setup(t, expanded);
+  const note = open(requirements, { 1: 6, 3: 5 });
+  tick(80);
+  note.edit(5, "!");
+  note.edit(5, "\n");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  note.edit(6, "- Refinement");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3]);
+  assert.deepEqual(note.view.state.queries, [3]);
+  assert.equal(note.transactions.at(-1).annotations.value, "sibling");
+  for (let i = 0; i < 20; i++) note.edit(6, "x");
+  await Promise.resolve();
+  assert.deepEqual(note.view.state.queries, [3]);
+});
+
+test("nested child to child never folds shared parent or a current ancestor", async t => {
+  const { open, tick } = await setup(t, expanded);
+  const note = open("# Parent\n- SR\n  * A\n    1) task\n  * B\n    child", { 1: 6, 2: 6, 3: 4, 5: 6 });
+  tick(80);
+  note.edit(4, "!");
+  note.move(note.line(5).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3]);
+  note.edit(6, "!");
+  note.move(note.line(2).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3]);
+});
+
+test("native foldability and live selection veto unsupported or unsafe sibling folds", async t => {
+  const { open, tick } = await setup(t, expanded);
+  const ends = {};
+  const note = open("first\n  inside\nother", ends);
+  tick(80);
+  note.edit(2, "!");
+  note.move(note.line(3).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  ends[1] = 3;
+  note.move(note.line(3).to - 1);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  ends[1] = 2;
+  note.move(note.line(3).from);
+  note.move(note.line(2).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+});
+
+test("manual unfold pins, insertion at the anchor maps it, manual fold clears it", async t => {
+  const { open, tick, plugin } = await setup(t, expanded);
+  const ends = { 2: 3 };
+  const note = open("intro\n- SR\n  child\n- Refinement", ends);
+  tick(80);
+  note.manual(2, true);
+  note.manual(2, false);
+  assert.deepEqual(plugin.files["note.md"].pins, [note.line(2).from]);
+  note.insert(note.line(2).from, "another\n");
+  delete ends[2];
+  ends[3] = 4;
+  assert.deepEqual(plugin.files["note.md"].pins, [note.line(3).from]);
+  note.edit(4, "!");
+  note.edit(5, "!");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  note.manual(3, true);
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+  note.move(note.line(2).from);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+  note.edit(4, "!");
+  note.edit(5, "!");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3]);
+});
+
+const sample = "# A\ncontent\n# B\nmore\n# C\nend";
+const ends = { 1: 2, 3: 4, 5: 6 };
+
+test("default collapses after initialization, clears stale pins and skips ranges hiding a cursor", async t => {
+  const pin = new Doc(sample).line(3).from;
+  const { open, tick, plugin, events } = await setup(t, { files: { "note.md": { pins: [pin], folded: [] } } });
+  const { rules, ...defaults } = plugin.settings;
+  assert.deepEqual(defaults, { onOpen: "collapsed", autoExpand: true, modifier: "None" });
+  assert.deepEqual(Object.keys(rules), ["headings", "bullets", "numbers", "indents"]);
+  for (const rule of Object.values(rules)) assert.deepEqual(rule, { enabled: true, mode: "relative", n: 0 });
+  const note = open(sample, ends, { at: 6 });
+  note.manual(3, true); // Obsidian's pre-existing fold restore, not a user action.
+  tick(80);
+  assert.deepEqual(note.folded(), [1, 3]);
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+  note.manual(1, false);
+  events["file-open"]();
+  tick(80);
+  assert.deepEqual(note.folded(), [3]);
+  assert.deepEqual(plugin.files["note.md"].pins, [0]);
+});
+
+const week = "## Week4\n### User req\n#### UR\nrequest\n#### SR\nsystem\n#### Refinement\n##### Detail\nbody\n### Other\n#### Task\nbody";
+const weekEnds = { 1: 12, 2: 9, 3: 4, 5: 6, 7: 9, 8: 9, 10: 12, 11: 12 };
+
+test("Fold all at offset 0 leaves only Week4 visible at Relative 0, not Relative 1", async t => {
+  const { open, tick, plugin } = await setup(t, { files: { "note.md": { pins: [0, week.indexOf("### User req")] } } });
+  const root = open(week, weekEnds);
+  tick(80);
+  assert.equal(root.view.state.selection.main.head, 0);
+  assert.deepEqual(root.folded(), [1, 2, 3, 5, 7, 8, 10, 11]);
+  assert.deepEqual(root.view.state.folds.ranges[0], { from: "## Week4".length, to: week.length });
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+
+  plugin.settings.rules.headings.n = 1;
+  const next = open(week, weekEnds, { path: "next.md", initial: [1] });
+  tick(80);
+  assert.deepEqual(next.folded(), [2, 3, 5, 7, 8, 10, 11]);
+});
+
+test("Fold all allows the header end but protects selections through the last body position", async t => {
+  const { open, tick } = await setup(t);
+  const refinement = open(week, weekEnds, { initial: [1, 2, 7] });
+  refinement.move(refinement.line(7).to);
+  const note = open(sample, ends, { path: "other.md" });
+  note.view.dispatch({ selection: selection([cursor(0), cursor(note.line(4).to)]) });
+  tick(80);
+  assert.deepEqual(refinement.folded(), [3, 5, 7, 8, 10, 11]);
+  assert.deepEqual(note.folded(), [1, 5]);
+});
+
+test("arrows open only the landed header and restore previous peeks without losing nested folds", async t => {
+  const { open, tick } = await setup(t);
+  const note = open(week, weekEnds);
+  tick(80);
+  note.arrow("ArrowRight"); // Week4
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2, 3, 5, 7, 8, 10, 11]);
+  note.arrow("ArrowDown"); // User req
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3, 5, 7, 8, 10, 11]);
+  note.arrow("ArrowDown"); // UR
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [5, 7, 8, 10, 11]);
+  note.move(note.line(4).from);
+  note.arrow("ArrowDown"); // SR
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3, 7, 8, 10, 11]);
+  note.move(note.line(6).from);
+  note.arrow("ArrowDown"); // Refinement, but not Detail
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3, 5, 8, 10, 11]);
+  note.move(note.line(1).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2, 3, 5, 7, 8, 10, 11]);
+});
+
+test("host restore and incidental updates neither pin nor cancel a pending open", async t => {
+  const pin = new Doc(sample).line(3).from;
+  const { open, tick, plugin } = await setup(t, { files: { "note.md": { pins: [pin] } } });
+  const note = open(sample, ends, { initial: [1] });
+  tick(20);
+  note.manual(1, false);
+  note.manual(3, true);
+  note.move(note.line(5).from);
+  note.view.dispatch({ changes: { from: note.line(6).to, insert: "!" } });
+  note.view.dispatch({ changes: { from: note.line(6).to, insert: "!" }, userEvent: "set" });
+  assert.deepEqual([...note.session.pins], []);
+  assert.equal(note.session.settled, false);
+  tick(40);
+  assert.equal(note.session.settled, true);
+  assert.deepEqual(note.folded(), [1, 3, 5]);
+  assert.equal(note.transactions.at(-1).annotations.value, "open");
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+});
+
+test("Remember last state restores a child pin protecting its path until manually folded", async t => {
+  const text = "# A\n### B\n- child\n  body\n# C";
+  const pin = new Doc(text).line(3).from;
+  const { open, tick, plugin } = await setup(t, {
+    settings: { onOpen: "remember" }, files: { "note.md": { pins: [pin], folded: [0, text.indexOf("### B")] } }
+  });
+  const note = open(text, { 1: 4, 2: 4, 3: 4 }, { at: 5, initial: [1, 2] });
+  tick(80);
+  assert.deepEqual(note.folded(), []);
+  note.edit(4, "!");
+  note.move(note.line(5).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  assert.deepEqual(plugin.files["note.md"].pins, [pin]);
+  note.manual(3, true);
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+  note.move(note.line(2).from);
+  note.move(note.line(5).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [1, 3]);
+});
+
+test("a selection on a sibling header or inside its body vetoes folding it", async t => {
+  const { open, tick } = await setup(t, expanded);
+  const note = open(sample, ends);
+  tick(80);
+  for (const n of [1, 2]) {
+    note.edit(2, "!");
+    note.view.dispatch({ selection: selection([cursor(note.line(3).from), cursor(note.line(n).from)]) });
+    await Promise.resolve();
+    assert.deepEqual(note.folded(), []);
+  }
+});
+
+test("collapsed mode applies rules, skips literals and preserves eligible nested ranges", async t => {
+  const rules = { headings: { n: 1 }, bullets: { enabled: false }, numbers: { mode: "absolute", n: 2 } };
+  const { open, tick } = await setup(t, { settings: { rules } });
+  const text = "---\n# YAML\n---\n### Heading\n- bullet\n  1. xxx\n    child\n#### Deep\n~~~\n# code\n~~~\nend";
+  const note = open(text, { 1: 3, 2: 3, 4: 12, 5: 7, 6: 7, 8: 12, 9: 11, 10: 11 }, { initial: [4, 5] });
+  tick(80);
+  assert.deepEqual(note.folded(), [6, 8]);
+  assert.deepEqual(note.view.state.queries, [6, 7, 8, 12]);
+});
+
+test("edit-triggered rule uses the old sibling's kind and depth, not its child or destination", async t => {
+  const { open, tick, plugin } = await setup(t, { settings: { onOpen: "expanded", rules: { numbers: { n: 1 } } } });
+  const note = open("### H\n- list\n  1. xxx\n    child\n  * peer", { 3: 4 });
+  tick(80);
+  const leave = async () => {
+    note.edit(4, "!");
+    note.move(note.line(5).from);
+    await Promise.resolve();
+  };
+  await leave();
+  assert.deepEqual(note.folded(), []);
+  const rule = plugin.settings.rules.numbers;
+  rule.mode = "absolute";
+  rule.enabled = false;
+  await leave();
+  assert.deepEqual(note.folded(), []);
+  rule.enabled = true;
+  await leave();
+  assert.deepEqual(note.folded(), [3]);
+});
+
+test("Expand all removes existing folds and stale pins", async t => {
+  const { open, tick, plugin } = await setup(t, { ...expanded, files: { "note.md": { pins: [0], folded: [sample.indexOf("# B")] } } });
+  const note = open(sample, ends, { initial: [1, 3] });
+  tick(80);
+  assert.deepEqual(note.folded(), []);
+  assert.deepEqual(plugin.files["note.md"], { pins: [], folded: [] });
+});
+
+test("remember restores only saved native ranges, keeps first-seen file state and skips existing tabs", async t => {
+  const owner = { file: { path: "existing.md" }, editor: { cm: {} } };
+  const data = { settings: { onOpen: "remember" }, files: { "note.md": { pins: [0], folded: [0, sample.indexOf("# B"), 999] } } };
+  const { open, tick } = await setup(t, data, [{ view: owner }]);
+  const known = open(sample, ends, { initial: [5] });
+  const unknown = open(sample, ends, { path: "other.md", initial: [1] });
+  const existing = open(sample, ends, { owner, initial: [5] });
+  tick(80);
+  assert.deepEqual(known.folded(), [3]);
+  assert.deepEqual([...known.session.pins], [0]);
+  assert.deepEqual(unknown.folded(), [1]);
+  assert.deepEqual(existing.transactions, []);
+});
+
+test("early editing cancels pending open; closing before initialization cancels the timer", async t => {
+  const { open, tick } = await setup(t);
+  const edited = open(sample, ends);
+  const closed = open(sample, ends, { path: "other.md" });
+  edited.edit(1, "!");
+  closed.session.destroy();
+  tick(100);
+  assert.deepEqual(edited.folded(), []);
+  assert.deepEqual(closed.transactions, []);
+});
+
+test("an early arrow cancels open even when auto-expand is off or inverted", async t => {
+  const { open, tick, plugin } = await setup(t, { settings: { autoExpand: false, modifier: "Alt" } });
+  const plain = open(sample, ends);
+  plain.arrow("ArrowDown");
+  plugin.settings.autoExpand = true;
+  const inverted = open(sample, ends, { path: "other.md" });
+  inverted.arrow("ArrowDown", { altKey: true });
+  tick(80);
+  assert.deepEqual(plain.folded(), []);
+  assert.deepEqual(inverted.folded(), []);
+});
+
+const peekText = "intro\n- UR\n  - request\n- SR\n  - latency";
+const peekEnds = { 2: 3, 4: 5 };
+
+test("down through UR keeps it open, then restores UR and expands SR in one transaction", async t => {
+  const { open, tick } = await setup(t);
+  const note = open(peekText, peekEnds);
+  tick(80);
+  assert.deepEqual(note.folded(), [2, 4]);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [4]);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.equal(note.view.state.selection.main.head, note.line(3).from);
+  assert.deepEqual(note.folded(), [4]);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2]);
+  assert.equal(note.transactions.at(-1).effects.length, 2);
+  assert.equal(note.transactions.at(-1).annotations.value, "peek");
+  assert.equal(note.view.state.selection.main.head, note.line(4).from);
+  note.move(note.line(1).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2, 4]);
+});
+
+test("moving up to the UR header keeps it open; moving above it restores the fold", async t => {
+  const { open, tick } = await setup(t);
+  const note = open(peekText, peekEnds);
+  tick(80);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  note.move(note.line(3).to);
+  await Promise.resolve();
+  note.arrow("ArrowUp");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [4]);
+  note.arrow("ArrowUp");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2, 4]);
+});
+
+test("manual fold ends a peek and manual unfold keeps UR open on leaving after an edit", async t => {
+  const { open, tick, plugin } = await setup(t);
+  const note = open(peekText, peekEnds);
+  tick(80);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  note.manual(2, true);
+  assert.equal(note.session.peeks.size, 0);
+  note.manual(2, false);
+  note.edit(3, "!");
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  assert.deepEqual(plugin.files["note.md"].pins, [note.line(2).from]);
+});
+
+test("inverted modifier suppresses SR expansion without blocking UR restoration", async t => {
+  const { open, tick } = await setup(t, { settings: { modifier: "Ctrl" } });
+  const note = open(peekText, peekEnds);
+  tick(80);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [4]);
+  note.move(note.line(3).from);
+  assert.equal(note.arrow("ArrowDown", { ctrlKey: true }), true);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2, 4]);
+  assert.equal(note.view.state.selection.main.head, note.line(4).from);
+});
+
+test("a peek maps across an unrelated edit and restores its fold regardless of threshold", async t => {
+  const { open, tick } = await setup(t, { settings: { rules: { bullets: { n: 1 } } } });
+  const note = open(peekText, peekEnds);
+  tick(80);
+  note.manual(2, true);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  note.edit(1, "!");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2]);
+});
+
+test("editing a peek promotes it: only an eligible sibling folds on leave", async t => {
+  const { open, tick, plugin } = await setup(t, { settings: { onOpen: "expanded" } });
+  for (const n of [1, 0]) {
+    plugin.settings.rules.bullets.n = n;
+    const note = open(peekText, peekEnds, { path: `peek-${n}.md` });
+    tick(80);
+    note.manual(2, true);
+    note.arrow("ArrowDown");
+    await Promise.resolve();
+    assert.equal(note.session.peeks.size, 1);
+    note.edit(3, "!");
+    assert.equal(note.session.peeks.size, 0);
+    note.move(note.line(4).from);
+    await Promise.resolve();
+    assert.deepEqual(note.folded(), n === 0 ? [2] : []);
+    if (n === 0) assert.equal(note.transactions.at(-1).annotations.value, "sibling");
+  }
+});
+
+test("a pinned child delays peek restoration without removing the parent peek", async t => {
+  const { open, tick } = await setup(t);
+  const note = open("intro\n- parent\n  - child\n    body\n- peer", { 2: 4, 3: 4 });
+  tick(80);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  note.manual(3, false);
+  note.move(note.line(5).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), []);
+  note.manual(3, true);
+  note.move(note.line(1).from);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [2, 3]);
+});
+
+test("arrow navigation obeys toggle, Ctrl+Up/Down and both hotkey commands invert", async t => {
+  const { open, tick, commands, plugin } = await setup(t);
+  const note = open(sample, ends, { at: 2 });
+  tick(80);
+  assert.deepEqual(note.folded(), [3, 5]);
+  assert.equal(note.arrow("ArrowDown"), false);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [5]);
+  note.manual(3, true);
+  plugin.settings.modifier = "Ctrl";
+  note.move(note.line(4).from);
+  assert.equal(note.arrow("ArrowUp", { ctrlKey: true }), true);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3, 5]);
+  commands["toggle-auto-expand"].callback();
+  note.move(note.line(2).from);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3, 5]);
+  note.move(note.line(2).from);
+  assert.equal(note.arrow("ArrowDown", { ctrlKey: true }), true);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [5]);
+  note.manual(3, true);
+  note.move(note.line(4).from);
+  commands["invert-up"].editorCallback(note.owner.editor);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [5]);
+  note.move(note.line(4).from);
+  commands["invert-down"].editorCallback(note.owner.editor);
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3]);
+  assert.deepEqual(plugin.files["note.md"].pins, []);
+});
+
+test("horizontal arrows expand on landing; only the configured single modifier is intercepted", async t => {
+  const { open, tick, plugin } = await setup(t);
+  const note = open(sample, ends, { at: 2 });
+  tick(80);
+  note.move(note.line(2).to);
+  note.arrow("ArrowRight");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [5]);
+  note.move(note.line(6).from);
+  note.arrow("ArrowLeft");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [3]);
+  note.move(note.line(5).from);
+  note.arrow("ArrowLeft"); // far edge of the line 3-4 placeholder
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [5]);
+  assert.equal(note.view.state.selection.main.head, note.line(3).to);
+  for (const key of ["Alt", "Shift", "Meta"]) {
+    plugin.settings.modifier = key;
+    const props = { [key.toLowerCase() + "Key"]: true };
+    assert.equal(note.arrow("ArrowRight", props), true);
+    assert.equal(note.arrow("ArrowLeft", { ...props, ctrlKey: true }), false);
+  }
+});
+
+test("300 ms debounce coalesces changes; unload flushes behind the in-flight save", async t => {
+  const { plugin, open, tick, saved } = await setup(t);
+  let release;
+  plugin.saveData = data => { saved.push(data); if (saved.length === 1) return new Promise(resolve => { release = resolve; }); };
+  const note = open(sample, ends);
+  tick(80);
+  note.manual(1, false);
+  tick(200);
+  note.manual(3, false);
+  tick(299);
+  await Promise.resolve();
+  assert.equal(saved.length, 0);
+  tick(1);
+  await Promise.resolve();
+  assert.equal(saved.length, 1);
+  note.manual(5, false);
+  const flushed = plugin.onunload();
+  await Promise.resolve();
+  assert.equal(saved.length, 1);
+  release();
+  await flushed;
+  assert.equal(saved.length, 2);
+  assert.deepEqual(saved[0].files["note.md"].folded, [note.line(5).from]);
+  assert.deepEqual(saved[1].files["note.md"].folded, []);
+  assert.equal(saved[1].files["note.md"].pins.length, 3);
+});

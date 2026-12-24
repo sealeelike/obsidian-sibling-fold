@@ -1,0 +1,14 @@
+{
+  "name": "obsidian-sibling-fold",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "node main.test.js"
+  },
+  "license": "MIT",
+  "author": "Sea Lee",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sealeelike/obsidian-sibling-fold.git"
+  }
+}

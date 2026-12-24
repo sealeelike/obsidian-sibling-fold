@@ -1,0 +1,10 @@
+{
+  "id": "sibling-fold",
+  "name": "Sibling Fold",
+  "version": "0.1.0",
+  "minAppVersion": "1.0.0",
+  "description": "Fold the sibling you finished editing and expand folded blocks as you navigate.",
+  "author": "Sea Lee",
+  "authorUrl": "https://github.com/sealeelike",
+  "isDesktopOnly": false
+}
