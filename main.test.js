@@ -43,7 +43,7 @@ class Setting {
   constructor(container) { this.container = container; }
   setName(name) { this.container[name] = this; return this; }
   setDesc() { return this; }
-  setHeading() { return this; }
+  setHeading() { this.heading = true; return this; }
   addDropdown() { return this; }
   addText() { return this; }
   addToggle(init) { init(this); return this; }
@@ -54,8 +54,16 @@ class MarkdownView {
   buttons = [];
   getMode() { return this.mode ?? "source"; }
   addAction(icon, name, click) {
-    const button = { icon, name, click, remove() { this.removed = true; } };
-    this.buttons.push(button);
+    const buttons = this.buttons;
+    const button = {
+      icon, name, click,
+      remove() { this.removed = true; },
+      after(other) {
+        buttons.splice(buttons.indexOf(other), 1);
+        buttons.splice(buttons.indexOf(this) + 1, 0, other);
+      }
+    };
+    buttons.unshift(button); // Native addAction prepends to the view header.
     return button;
   }
   visible() { return this.buttons.filter(button => !button.removed); }
@@ -350,7 +358,12 @@ test("default collapses after initialization, clears stale pins and skips ranges
   const pin = new Doc(sample).line(3).from;
   const { open, tick, plugin, events } = await setup(t, { files: { "note.md": { pins: [pin], folded: [] } } });
   const { rules, ...defaults } = plugin.settings;
-  assert.deepEqual(defaults, { onOpen: "collapsed", autoExpand: true, modifier: "None", showGlobalButtons: true, showLevelButtons: true });
+  assert.deepEqual(defaults, {
+    onOpen: "collapsed", autoExpand: true, modifier: "None",
+    showGlobalButtons: true, showExpandAll: true, showCollapseAll: true,
+    showLevelButtons: false, showExpandLevel: true, showCollapseLevel: true,
+    showStepButtons: true, showStepPrev: true, showStepNext: true
+  });
   assert.deepEqual(Object.keys(rules), ["headings", "bullets", "numbers", "indents"]);
   for (const rule of Object.values(rules)) assert.deepEqual(rule, { enabled: true, mode: "relative", n: 0 });
   const note = open(sample, ends, { at: 6 });
@@ -866,15 +879,175 @@ test("Expand all and Collapse all end transient peeks and win over pending file-
   }
 });
 
-test("native view actions share command names, deduplicate, target their own pane, toggle live and clean up", async t => {
+const reading = "# Root\n## One\n### Alpha\nbody\n### Beta\nbody\n## Two\nbody";
+const readingEnds = { 1: 8, 2: 6, 3: 4, 5: 6, 7: 8 };
+
+test("Next and Previous fold step visit exactly one open DFS path, stopping at both ends", async t => {
+  const { open, tick, plugin } = await setup(t);
+  const note = open(reading, readingEnds);
+  tick(80);
+  for (const rule of Object.values(plugin.settings.rules)) rule.enabled = false;
+  const states = [
+    [null, [1, 2, 3, 5, 7]],
+    [1, [2, 3, 5, 7]],
+    [2, [3, 5, 7]],
+    [3, [5, 7]],
+    [5, [3, 7]],
+    [7, [2, 3, 5]]
+  ];
+  const step = (id, index) => {
+    const before = note.transactions.length;
+    note.command(id);
+    assert.equal(note.transactions.length, before + 1);
+    const tr = note.transactions.at(-1);
+    assert.equal(tr.annotations.value, "toolbar");
+    const [header, folded] = states[index];
+    assert.deepEqual(note.folded(), folded);
+    if (header) {
+      assert.equal(tr.scrollIntoView, true);
+      assert.deepEqual(note.view.state.selection.ranges, [cursor(note.line(header).from)]);
+    }
+    assert.deepEqual(plugin.files["note.md"].pins, []);
+    assert.equal(note.session.peeks.size, 0);
+  };
+  assert.deepEqual(note.folded(), states[0][1]);
+  for (let i = 1; i < states.length; i++) step("next-fold-step", i);
+  assert.equal(note.transactions.at(-1).effects.length, 3);
+  const end = note.transactions.length;
+  note.command("next-fold-step");
+  assert.equal(note.transactions.length, end);
+  for (let i = states.length - 2; i >= 0; i--) step("previous-fold-step", i);
+  note.command("previous-fold-step");
+  await Promise.resolve();
+  assert.equal(note.transactions.length, end + states.length - 1);
+});
+
+test("non-canonical level expansion resumes at the first visible fold or before the last unfolded block", async t => {
+  const { open, tick } = await setup(t);
+  const note = open(tree, treeEnds);
+  tick(80);
+  note.command("expand-one-level"); // Two roots open.
+  note.command("next-fold-step");
+  assert.deepEqual(note.folded(), [3, 5, 6, 7]);
+  assert.equal(note.view.state.selection.main.head, note.line(2).from);
+  note.command("collapse-all");
+  note.command("expand-one-level");
+  note.command("previous-fold-step");
+  assert.deepEqual(note.folded(), [5, 6, 7]);
+  assert.equal(note.view.state.selection.main.head, note.line(3).from);
+  note.command("expand-all");
+  const before = note.transactions.length;
+  note.command("next-fold-step");
+  assert.equal(note.transactions.length, before);
+  note.command("previous-fold-step");
+  assert.deepEqual(note.folded(), [1, 2, 3, 7]);
+  assert.equal(note.view.state.selection.main.head, note.line(6).from);
+});
+
+test("a folded ancestor with open descendants is not a canonical path; no foldable blocks means no step", async t => {
+  const { open, tick } = await setup(t, expanded);
+  const note = open(reading, readingEnds);
+  const empty = open("plain text", {}, { path: "empty.md" });
+  tick(80);
+  note.manual(1, true);
+  note.command("next-fold-step");
+  assert.deepEqual(note.folded(), [2, 3, 5, 7]);
+  assert.equal(note.view.state.selection.main.head, 0);
+  empty.command("previous-fold-step");
+  empty.command("next-fold-step");
+  assert.deepEqual(empty.transactions, []);
+});
+
+test("steps skip literals and nonfoldable parents, retaining the nearest foldable ancestor", async t => {
+  const { open, tick } = await setup(t, expanded);
+  const text = "---\n# YAML\n---\n# Root\n~~~\n# Code\n~~~\n- parent\n  - child\n    body\n# Other\nbody";
+  const note = open(text, { 1: 3, 2: 3, 4: 10, 5: 7, 6: 7, 9: 10, 11: 12 });
+  tick(80);
+  note.command("collapse-all");
+  note.manual(1, true);
+  note.manual(5, true);
+  note.command("next-fold-step");
+  assert.deepEqual(note.folded(), [1, 5, 9, 11]);
+  note.command("next-fold-step");
+  assert.deepEqual(note.folded(), [1, 5, 11]);
+  assert.equal(note.view.state.selection.main.head, note.line(9).from);
+  note.command("next-fold-step");
+  assert.deepEqual(note.folded(), [1, 4, 5, 9]);
+  assert.equal(note.view.state.selection.main.head, note.line(11).from);
+});
+
+test("Previous to all folded rescues an interior cursor to the first header but leaves a safe cursor alone", async t => {
+  const { open, tick } = await setup(t);
+  const note = open(peekText, peekEnds);
+  tick(80);
+  note.command("next-fold-step");
+  note.move(note.line(3).to);
+  note.command("previous-fold-step");
+  assert.deepEqual(note.folded(), [2, 4]);
+  assert.equal(note.view.state.selection.main.head, note.line(2).from);
+  assert.equal(note.transactions.at(-1).scrollIntoView, true);
+  note.command("next-fold-step");
+  note.move(0);
+  note.command("previous-fold-step");
+  assert.equal(note.view.state.selection.main.head, 0);
+  assert.equal(note.transactions.at(-1).scrollIntoView, false);
+});
+
+test("a pending arrow peek cannot undo Previous fold step on the same header", async t => {
+  const { open, tick } = await setup(t);
+  const note = open(reading, readingEnds);
+  tick(80);
+  note.command("next-fold-step");
+  note.arrow("ArrowRight");
+  note.command("previous-fold-step");
+  await Promise.resolve();
+  assert.deepEqual(note.folded(), [1, 2, 3, 5, 7]);
+  assert.equal(note.session.peeks.size, 0);
+  assert.equal(note.transactions.at(-1).annotations.value, "toolbar");
+});
+
+test("step commands clear peeks and just the pins they fold, then persist the new path", async t => {
+  const { open, tick, plugin, saved } = await setup(t, { settings: { onOpen: "remember" } });
+  const note = open(reading, readingEnds, { initial: [1, 2, 3, 5, 7] });
+  tick(80);
+  note.manual(1, false);
+  note.arrow("ArrowDown");
+  await Promise.resolve();
+  assert.equal(note.session.peeks.size, 1);
+  note.manual(3, false);
+  note.command("next-fold-step");
+  await Promise.resolve();
+  assert.equal(note.session.peeks.size, 0);
+  assert.deepEqual(note.folded(), [3, 7]);
+  assert.deepEqual([...note.session.pins], [0]);
+  tick(300);
+  await plugin.writes;
+  const record = saved.at(-1).files["note.md"];
+  assert.deepEqual(record.pins, [0]);
+  assert.deepEqual(record.folded.toSorted((a, b) => a - b), [note.line(3).from, note.line(7).from]);
+});
+
+function displaySettings(plugin) {
+  const settings = plugin.tab.containerEl = {
+    empty() { for (const key of Object.keys(this)) if (key !== "empty") delete this[key]; }
+  };
+  plugin.tab.display();
+  return settings;
+}
+
+test("native view actions deduplicate, target their own pane, toggle live in order and clean up", async t => {
   const first = new MarkdownView(), second = new MarkdownView();
   const leaves = [{ view: first }, { view: {} }];
   const { open, events, commands, plugin, tick, saved } = await setup(t, expanded, leaves);
-  const icons = ["unfold-vertical", "fold-vertical", "square-plus", "square-minus"];
-  const names = ["Expand all", "Collapse all", "Expand one level", "Collapse one level"];
+  const icons = ["unfold-vertical", "fold-vertical", "step-back", "step-forward"];
+  const names = ["Expand all", "Collapse all", "Previous step", "Next step"];
   assert.deepEqual(first.buttons.map(b => b.icon), icons);
   assert.deepEqual(first.buttons.map(b => b.name), names);
-  assert.deepEqual(names.map(name => commands[name.toLowerCase().replaceAll(" ", "-")].name), names);
+  assert.equal(commands["previous-fold-step"].name, "Previous fold step");
+  assert.equal(commands["next-fold-step"].name, "Next fold step");
+  for (const name of ["Expand all", "Collapse all", "Expand one level", "Collapse one level"]) {
+    assert.equal(commands[name.toLowerCase().replaceAll(" ", "-")].name, name);
+  }
   const a = open(tree, treeEnds, { owner: first });
   const b = open(tree, treeEnds, { owner: second, path: "second.md" });
   tick(80);
@@ -884,41 +1057,102 @@ test("native view actions share command names, deduplicate, target their own pan
   first.click("Collapse all");
   assert.deepEqual(a.folded(), treeFolds);
   assert.deepEqual(b.folded(), []);
+  first.click("Next step");
+  assert.deepEqual(a.folded(), [2, 3, 5, 6, 7]);
+  first.click("Previous step");
+  assert.deepEqual(a.folded(), treeFolds);
+  assert.deepEqual(b.folded(), []);
+  const settings = displaySettings(plugin);
+  assert.equal(settings["Header buttons"].heading, true);
+  assert.equal(settings["Global buttons"].value, true);
+  assert.equal(settings["Level buttons"].value, false);
+  assert.equal(settings["Step buttons"].value, true);
+  assert.equal(settings["Level — Expand one level"], undefined);
+  settings["Level buttons"].change(true);
+  const all = [...icons.slice(0, 2), "square-plus", "square-minus", ...icons.slice(2)];
+  const check = wanted => {
+    for (const view of [first, second]) assert.deepEqual(view.visible().map(b => b.icon), wanted);
+  };
+  check(all);
   first.click("Expand one level");
   assert.deepEqual(a.folded(), [2, 3, 6, 7]);
   first.click("Expand all");
   first.click("Collapse one level");
   assert.deepEqual(a.folded(), [3, 7]);
-  const settings = plugin.tab.containerEl = { empty() {} };
-  plugin.tab.display();
-  const global = settings["Show global fold buttons"], level = settings["Show level fold buttons"];
-  assert.equal(global.value, true);
-  assert.equal(level.value, true);
-  global.change(false);
-  for (const view of [first, second]) assert.deepEqual(view.visible().map(b => b.icon), icons.slice(2));
-  level.change(false);
+  settings["Global buttons"].change(false);
+  check(all.slice(2));
+  settings["Step buttons"].change(false);
+  check(all.slice(2, 4));
+  settings["Level buttons"].change(false);
   events["active-leaf-change"]();
-  for (const view of [first, second]) assert.deepEqual(view.visible(), []);
+  check([]);
   b.command("collapse-all");
   assert.deepEqual(b.folded(), treeFolds);
-  global.change(true);
-  for (const view of [first, second]) assert.deepEqual(view.visible().map(b => b.icon), icons.slice(0, 2));
-  level.change(true);
-  for (const view of [first, second]) assert.deepEqual(view.visible().map(b => b.icon), icons);
+  b.command("next-fold-step");
+  assert.deepEqual(b.folded(), [2, 3, 5, 6, 7]);
+  settings["Step buttons"].change(true);
+  settings["Level buttons"].change(true);
+  settings["Global buttons"].change(true);
+  check(all);
   leaves.pop();
   events["layout-change"]();
   assert.deepEqual(second.visible(), []);
-  level.change(false);
+  settings["Level buttons"].change(false);
   await plugin.onunload();
   assert.deepEqual(first.visible(), []);
   assert.equal(saved.at(-1).settings.showLevelButtons, false);
 });
 
+test("legacy group values survive migration; each button toggle updates all panes and survives its master switch", async t => {
+  const views = [new MarkdownView(), new MarkdownView()];
+  const data = { settings: { showGlobalButtons: false, showLevelButtons: true } };
+  const { plugin, events, saved } = await setup(t, data, views.map(view => ({ view })));
+  const settings = displaySettings(plugin);
+  const rows = [
+    ["Global", "Expand all", "showExpandAll"], ["Global", "Collapse all", "showCollapseAll"],
+    ["Level", "Expand one level", "showExpandLevel"], ["Level", "Collapse one level", "showCollapseLevel"],
+    ["Step", "Previous step", "showStepPrev"], ["Step", "Next step", "showStepNext"]
+  ];
+  const check = expected => {
+    for (const view of views) assert.deepEqual(view.visible().map(b => b.name), expected.map(row => row[1]));
+  };
+  check(rows.slice(2));
+  assert.equal(settings["Global — Expand all"], undefined);
+  settings["Global buttons"].change(true);
+  check(rows);
+  for (const [group, name, key] of rows) {
+    const label = `${group} — ${name}`;
+    const master = `${group} buttons`;
+    assert.equal(settings[label].value, true);
+    settings[label].change(false);
+    assert.equal(plugin.settings[key], false);
+    const others = rows.filter(row => row[1] !== name);
+    check(others);
+    settings[master].change(false);
+    assert.equal(settings[label], undefined);
+    check(rows.filter(row => row[0] !== group));
+    settings[master].change(true);
+    assert.equal(settings[label].value, false);
+    events["layout-change"]();
+    check(others);
+    settings[label].change(true);
+    check(rows);
+  }
+  settings["Global — Expand all"].change(false);
+  settings["Level — Collapse one level"].change(false);
+  settings["Step — Previous step"].change(false);
+  check([rows[1], rows[2], rows[5]]);
+  await plugin.onunload();
+  check([]);
+  assert.equal(saved.at(-1).settings.showStepPrev, false);
+  assert.equal(saved.at(-1).settings.showLevelButtons, true);
+});
+
 test("Reading view actions ignore absent or inactive CM editors and honor saved button visibility", async t => {
   const view = new MarkdownView();
   view.mode = "preview";
-  const { open, tick } = await setup(t, { settings: { onOpen: "expanded", showLevelButtons: false } }, [{ view }]);
-  assert.deepEqual(view.visible().map(b => b.name), ["Expand all", "Collapse all"]);
+  const { open, tick } = await setup(t, { settings: { onOpen: "expanded", showLevelButtons: false, showStepPrev: false } }, [{ view }]);
+  assert.deepEqual(view.visible().map(b => b.name), ["Expand all", "Collapse all", "Next step"]);
   view.click("Collapse all");
   const note = open(sample, ends, { owner: view });
   tick(80);

@@ -15,10 +15,13 @@ Edit a block or any of its children, then move to a sibling. The block you left 
 
 ## Note header buttons
 
-Each button also has a command under **Settings → Hotkeys → Sibling Fold**. Both button groups are on by default. Hide either group in Sibling Fold settings without disabling its commands.
+Under **Sibling Fold → Header buttons**, toggle a group or its individual buttons. **Global** and **Step** are shown by default; **Level** is hidden. All six individual switches start on, so enabling Level shows both buttons. Hiding a group keeps your button choices. Existing group settings are preserved. Commands remain available under **Settings → Hotkeys → Sibling Fold**.
 
-- **Show global fold buttons:** **Expand all** opens every fold. **Collapse all** folds every foldable outline block, including nested blocks, but skips YAML and fenced code.
-- **Show level fold buttons:** **Expand one level** opens the shallowest visible folded blocks. **Collapse one level** folds the deepest visible unfolded blocks that can fold. Both use absolute depth.
+- **Global:** **Expand all** opens every fold. **Collapse all** folds every foldable outline block, including nested blocks, but skips YAML and fenced code.
+- **Level:** **Expand one level** opens the shallowest visible folded blocks. **Collapse one level** folds the deepest visible unfolded blocks that can fold. Both use absolute depth.
+- **Step:** Start with **Collapse all**, then use **Next step** to read foldable blocks in document order, parent before children. The cursor follows the current header. Only that block and its ancestors stay open; moving to a sibling folds the previous branch. **Previous step** retraces the outline back to all folded. The commands are **Next fold step** and **Previous fold step**.
+
+If the open blocks don’t form a single path, Next opens the first visible folded block (or stops if all are open). Previous steps to the block immediately before the last open block in document order.
 
 These actions work in editing mode, ignore auto-fold rules, end temporary peeks and save the result for **Remember last state**. Collapsing clears pins on targeted blocks and moves any cursor that would be hidden to the folded header. Expanding does not add pins.
 

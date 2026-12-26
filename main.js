@@ -4,12 +4,25 @@ const { EditorView, ViewPlugin } = require("@codemirror/view");
 const { foldable, foldedRanges, foldEffect, unfoldEffect } = require("@codemirror/language");
 
 const foldOrigin = Annotation.define();
-const defaults = { onOpen: "collapsed", autoExpand: true, modifier: "None", showGlobalButtons: true, showLevelButtons: true };
-const foldActions = [
-  { id: "expand-all", name: "Expand all", icon: "unfold-vertical", expand: true, level: false },
-  { id: "collapse-all", name: "Collapse all", icon: "fold-vertical", expand: false, level: false },
-  { id: "expand-one-level", name: "Expand one level", icon: "square-plus", expand: true, level: true },
-  { id: "collapse-one-level", name: "Collapse one level", icon: "square-minus", expand: false, level: true }
+const DEFAULT_SETTINGS = {
+  onOpen: "collapsed", autoExpand: true, modifier: "None",
+  showGlobalButtons: true, showExpandAll: true, showCollapseAll: true,
+  showLevelButtons: false, showExpandLevel: true, showCollapseLevel: true,
+  showStepButtons: true, showStepPrev: true, showStepNext: true
+};
+const buttonGroups = [
+  { key: "showGlobalButtons", name: "Global", actions: [
+    { key: "showExpandAll", id: "expand-all", name: "Expand all", icon: "unfold-vertical", expand: true },
+    { key: "showCollapseAll", id: "collapse-all", name: "Collapse all", icon: "fold-vertical", expand: false }
+  ] },
+  { key: "showLevelButtons", name: "Level", actions: [
+    { key: "showExpandLevel", id: "expand-one-level", name: "Expand one level", icon: "square-plus", expand: true, level: true },
+    { key: "showCollapseLevel", id: "collapse-one-level", name: "Collapse one level", icon: "square-minus", expand: false, level: true }
+  ] },
+  { key: "showStepButtons", name: "Step", actions: [
+    { key: "showStepPrev", id: "previous-fold-step", name: "Previous step", command: "Previous fold step", icon: "step-back", step: -1 },
+    { key: "showStepNext", id: "next-fold-step", name: "Next step", command: "Next fold step", icon: "step-forward", step: 1 }
+  ] }
 ];
 const modifiers = ["Ctrl", "Alt", "Shift", "Meta"];
 
@@ -88,11 +101,55 @@ function folds(state, line) {
   return ranges;
 }
 
-function actionRanges(state, { expand, level }) {
+function stepPlan(state, direction) {
+  const existing = folds(state);
+  const steps = [];
+  let last = -1, canonical = true;
+  for (const stack of outline(state)) {
+    const block = stack.at(-1);
+    const { line } = block;
+    const parent = stack.at(-2)?.nearestStep;
+    const folded = existing.get(line.from);
+    const range = folded ?? foldable(state, line.from, line.to);
+    if (!range) {
+      block.nearestStep = parent;
+      continue;
+    }
+    // In a single open path, each open block's parent is the previous open block.
+    if (!folded) {
+      if (parent !== steps[last]) canonical = false;
+      last = steps.length;
+    }
+    block.nearestStep = { line, range, parent, folded: !!folded };
+    steps.push(block.nearestStep);
+  }
+  let index = last + direction;
+  if (!canonical && direction > 0) {
+    // Pre-order guarantees the first folded block has no folded ancestor.
+    index = steps.findIndex(step => step.folded);
+    if (index < 0) return;
+  }
+  if (index < -1 || index >= steps.length) return;
+  const target = steps[index];
+  const open = new Set();
+  for (let step = target; step; step = step.parent) open.add(step);
+  const expand = [], collapse = [];
+  for (const step of steps) {
+    if (open.has(step)) {
+      if (step.folded) expand.push(step.range);
+    } else if (!step.folded) collapse.push(step.range);
+  }
+  const selection = target ? EditorSelection.single(target.line.from)
+    : selectionOutsideFolds(state.selection, collapse, steps[0].line.from);
+  return { expand, collapse, selection };
+}
+
+function actionPlan(state, { expand, level, step }) {
+  if (step) return stepPlan(state, step);
   const ranges = [];
   if (expand && !level) {
     foldedRanges(state).between(0, state.doc.length, (from, to) => { ranges.push({ from, to }); });
-    return ranges;
+    return { expand: ranges };
   }
   const existing = folds(state);
   let hiddenTo = -1, depth = expand ? Infinity : 0;
@@ -112,14 +169,14 @@ function actionRanges(state, { expand, level }) {
     }
     ranges.push(range);
   }
-  return ranges;
+  return expand ? { expand: ranges } : { collapse: ranges, selection: selectionOutsideFolds(state.selection, ranges) };
 }
 
-function selectionOutsideFolds(selection, ranges) {
+function selectionOutsideFolds(selection, ranges, headerStart) {
   const moved = selection.ranges.map(cursor => {
     // Outline order finds the outermost header first, including for nested folds.
     const range = ranges.find(r => cursor.from <= r.to && cursor.to > r.from);
-    return range ? EditorSelection.cursor(range.from) : cursor;
+    return range ? EditorSelection.cursor(headerStart ?? range.from) : cursor;
   });
   if (moved.some((cursor, i) => cursor !== selection.ranges[i])) return EditorSelection.create(moved, selection.mainIndex);
 }
@@ -265,10 +322,11 @@ class Session {
       source = this.previous;
     }
     if (!expand && !this.peeks.size && (source == null || source === current.from || !current.text.trim())) return;
-    // CM disallows dispatch during a view update. Recheck the destination before folding.
+    // CM disallows dispatch during a view update. Don't undo a newer fold action.
     queueMicrotask(() => {
       const live = this.view.state;
-      if (!this.file || live.doc !== state.doc || live.doc.lineAt(live.selection.main.head).from !== current.from) return;
+      if (!this.file || live.doc !== state.doc || foldedRanges(live) !== foldedRanges(state)) return;
+      if (live.doc.lineAt(live.selection.main.head).from !== current.from) return;
       const effects = [];
       const { main, ranges } = live.selection;
       const target = expand ? live.doc.lineAt(this.view.lineBlockAt(main.head).from) : current;
@@ -305,19 +363,20 @@ class Session {
   runAction(action) {
     this.bind();
     if (!this.file) return;
+    const { state } = this.view;
+    const plan = actionPlan(state, action);
+    if (!plan) return;
     this.navigate(false);
     this.peeks.clear();
     this.edited = this.previous = null;
-    const { state } = this.view;
-    const ranges = actionRanges(state, action);
-    if (!ranges.length) return this.remember();
-    let selection;
-    if (!action.expand) {
-      for (const range of ranges) this.pins.delete(state.doc.lineAt(range.from).from);
-      selection = selectionOutsideFolds(state.selection, ranges);
-    }
-    const effect = action.expand ? unfoldEffect : foldEffect;
-    dispatch(this.view, "toolbar", ranges.map(range => effect.of(range)), selection);
+    const { expand = [], collapse = [], selection } = plan;
+    if (!expand.length && !collapse.length) return this.remember();
+    for (const range of collapse) this.pins.delete(state.doc.lineAt(range.from).from);
+    const effects = [
+      ...expand.map(range => unfoldEffect.of(range)),
+      ...collapse.map(range => foldEffect.of(range))
+    ];
+    dispatch(this.view, "toolbar", effects, selection);
   }
 
   navigate(expand) {
@@ -347,7 +406,7 @@ class SiblingFold extends Plugin {
     for (const key of Object.keys(kinds)) {
       rules[key] = { enabled: true, mode: "relative", n: 0, ...data?.settings?.rules?.[key] };
     }
-    this.settings = { ...defaults, ...data?.settings, rules };
+    this.settings = { ...DEFAULT_SETTINGS, ...data?.settings, rules };
     this.files = data?.files ?? {};
     this.writes = Promise.resolve();
     this.save = debounce(() => {
@@ -382,8 +441,7 @@ class SiblingFold extends Plugin {
         if (session) session.arrow = false;
       }
     }))]);
-    this.buttons = new WeakMap();
-    this.headerViews = new Set();
+    this.buttons = new Map();
     this.refreshButtons();
     for (const event of ["layout-change", "active-leaf-change", "file-open"]) {
       this.registerEvent(workspace.on(event, () => {
@@ -391,9 +449,9 @@ class SiblingFold extends Plugin {
         this.refreshButtons();
       }));
     }
-    for (const action of foldActions) {
+    for (const action of buttonGroups.flatMap(group => group.actions)) {
       this.addCommand({
-        id: action.id, name: action.name,
+        id: action.id, name: action.command ?? action.name,
         editorCallback: (editor, view) => this.runAction(editor, view, action)
       });
     }
@@ -418,23 +476,24 @@ class SiblingFold extends Plugin {
 
   refreshButtons(leaves = this.app.workspace.getLeavesOfType("markdown")) {
     const views = new Set(leaves.map(leaf => leaf.view).filter(view => view instanceof MarkdownView));
-    for (const view of this.headerViews) {
-      if (views.has(view)) continue;
-      for (const button of this.buttons.get(view).values()) button.remove();
+    const visible = buttonGroups.filter(group => this.settings[group.key])
+      .flatMap(group => group.actions).filter(action => this.settings[action.key]);
+    for (const [view, buttons] of this.buttons) {
+      if (views.has(view) && buttons.size === visible.length && visible.every(action => buttons.has(action))) continue;
+      for (const button of buttons.values()) button.remove();
       this.buttons.delete(view);
     }
-    this.headerViews = views;
     for (const view of views) {
-      const buttons = this.buttons.get(view) ?? new Map();
+      if (this.buttons.has(view)) continue;
+      const buttons = new Map();
       this.buttons.set(view, buttons);
-      for (const action of foldActions) {
-        const visible = action.level ? this.settings.showLevelButtons : this.settings.showGlobalButtons;
-        if (visible && !buttons.has(action)) {
-          buttons.set(action, view.addAction(action.icon, action.name, () => this.runAction(view.editor, view, action)));
-        } else if (!visible && buttons.has(action)) {
-          buttons.get(action).remove();
-          buttons.delete(action);
-        }
+      let previous;
+      for (const action of visible) {
+        const button = view.addAction(action.icon, action.name, () => this.runAction(view.editor, view, action));
+        // Obsidian prepends native actions. Keep our buttons in reading order.
+        previous?.after(button);
+        buttons.set(action, button);
+        previous = button;
       }
     }
   }
@@ -472,15 +531,19 @@ class SiblingFoldSettings extends PluginSettingTab {
         for (const key of ["None", ...modifiers]) d.addOption(key, key);
         d.setValue(settings.modifier).onChange(change("modifier"));
       });
-    for (const [key, name, description] of [
-      ["showGlobalButtons", "Show global fold buttons", "Show Expand all and Collapse all in the note header."],
-      ["showLevelButtons", "Show level fold buttons", "Show Expand one level and Collapse one level in the note header."]
-    ]) {
-      new Setting(this.containerEl).setName(name).setDesc(description)
+    new Setting(this.containerEl).setName("Header buttons").setHeading();
+    const headerToggle = (key, name, master = false) => {
+      new Setting(this.containerEl).setName(name)
         .addToggle(t => t.setValue(settings[key]).onChange(value => {
           change(key)(value);
           this.plugin.refreshButtons();
+          if (master) this.display();
         }));
+    };
+    for (const group of buttonGroups) {
+      headerToggle(group.key, `${group.name} buttons`, true);
+      if (!settings[group.key]) continue;
+      for (const action of group.actions) headerToggle(action.key, `${group.name} — ${action.name}`);
     }
     new Setting(this.containerEl).setName("Auto-fold rules").setHeading()
       .setDesc("Keep the first n levels unfolded (0 folds all). Absolute counts total tree nesting; relative counts consecutive nesting within each syntax.");
