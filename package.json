@@ -1,6 +1,6 @@
 {
   "name": "obsidian-sibling-fold",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "scripts": {
     "test": "node main.test.js"
