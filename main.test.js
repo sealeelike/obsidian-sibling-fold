@@ -40,8 +40,20 @@ function rangeSet(ranges) {
 const cursor = head => ({ head, from: head, to: head, empty: true });
 const selection = (ranges, mainIndex = 0) => ({ ranges, mainIndex, main: ranges[mainIndex] });
 class Setting {
-  constructor(container) { this.container = container; }
-  setName(name) { this.container[name] = this; return this; }
+  constructor(container) {
+    this.container = container;
+    this.nameEl = {
+      children: [],
+      createSpan(options) { const span = { ...options }; this.children.push(span); return span; },
+      prepend(span) { this.children.splice(this.children.indexOf(span), 1); this.children.unshift(span); }
+    };
+  }
+  setName(name) {
+    this.container[name] = this;
+    (this.container.root ?? this.container)[name] = this;
+    this.nameEl.children = [name];
+    return this;
+  }
   setDesc() { return this; }
   setHeading() { this.heading = true; return this; }
   addDropdown() { return this; }
@@ -78,6 +90,7 @@ const modules = {
   "@codemirror/language": language,
   obsidian: {
     Plugin: class {}, PluginSettingTab: class {}, Setting, MarkdownView, editorInfoField: Symbol(),
+    setIcon(el, icon) { el.icon = icon; },
     debounce(fn, ms, reset) {
       assert.equal(reset, true);
       let timer;
@@ -1029,11 +1042,50 @@ test("step commands clear peeks and just the pins they fold, then persist the ne
 
 function displaySettings(plugin) {
   const settings = plugin.tab.containerEl = {
-    empty() { for (const key of Object.keys(this)) if (key !== "empty") delete this[key]; }
+    groups: [],
+    createDiv(options) {
+      const group = { ...options, root: this };
+      this.groups.push(group);
+      return group;
+    },
+    empty() {
+      for (const key of Object.keys(this)) if (this[key] instanceof Setting) delete this[key];
+      this.groups = [];
+    }
   };
   plugin.tab.display();
   return settings;
 }
+
+test("header button settings nest enabled groups and prepend their action icons", async t => {
+  const { plugin } = await setup(t);
+  const settings = displaySettings(plugin);
+  assert.equal(settings.groups.length, 2);
+  settings["Level buttons"].change(true);
+  const groups = [
+    ["Global", [["Expand all", "unfold-vertical"], ["Collapse all", "fold-vertical"]]],
+    ["Level", [["Expand one level", "square-plus"], ["Collapse one level", "square-minus"]]],
+    ["Step", [["Previous step", "step-back"], ["Next step", "step-forward"]]]
+  ];
+  assert.equal(settings.groups.length, 3);
+  for (const [index, [name, actions]] of groups.entries()) {
+    const group = settings.groups[index];
+    assert.equal(group.cls, "sf-setting-group");
+    assert.equal(settings[`${name} buttons`].container, settings);
+    assert.equal(Object.values(group).filter(value => value instanceof Setting).length, 2);
+    for (const [label, icon] of actions) {
+      const row = settings[label];
+      assert.equal(row.container, group);
+      assert.deepEqual(row.nameEl.children, [{ cls: "sf-setting-icon", icon }, label]);
+      assert.equal(settings[`${name} — ${label}`], undefined);
+    }
+  }
+  settings["Global buttons"].change(false);
+  assert.equal(settings.groups.length, 2);
+  assert.equal(settings["Expand all"], undefined);
+  assert.equal(settings["Collapse all"], undefined);
+  await plugin.onunload();
+});
 
 test("native view actions deduplicate, target their own pane, toggle live in order and clean up", async t => {
   const first = new MarkdownView(), second = new MarkdownView();
@@ -1067,7 +1119,7 @@ test("native view actions deduplicate, target their own pane, toggle live in ord
   assert.equal(settings["Global buttons"].value, true);
   assert.equal(settings["Level buttons"].value, false);
   assert.equal(settings["Step buttons"].value, true);
-  assert.equal(settings["Level — Expand one level"], undefined);
+  assert.equal(settings["Expand one level"], undefined);
   settings["Level buttons"].change(true);
   const all = [...icons.slice(0, 2), "square-plus", "square-minus", ...icons.slice(2)];
   const check = wanted => {
@@ -1117,11 +1169,11 @@ test("legacy group values survive migration; each button toggle updates all pane
     for (const view of views) assert.deepEqual(view.visible().map(b => b.name), expected.map(row => row[1]));
   };
   check(rows.slice(2));
-  assert.equal(settings["Global — Expand all"], undefined);
+  assert.equal(settings["Expand all"], undefined);
   settings["Global buttons"].change(true);
   check(rows);
   for (const [group, name, key] of rows) {
-    const label = `${group} — ${name}`;
+    const label = name;
     const master = `${group} buttons`;
     assert.equal(settings[label].value, true);
     settings[label].change(false);
@@ -1138,9 +1190,9 @@ test("legacy group values survive migration; each button toggle updates all pane
     settings[label].change(true);
     check(rows);
   }
-  settings["Global — Expand all"].change(false);
-  settings["Level — Collapse one level"].change(false);
-  settings["Step — Previous step"].change(false);
+  settings["Expand all"].change(false);
+  settings["Collapse one level"].change(false);
+  settings["Previous step"].change(false);
   check([rows[1], rows[2], rows[5]]);
   await plugin.onunload();
   check([]);

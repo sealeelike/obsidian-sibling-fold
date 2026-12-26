@@ -1,4 +1,4 @@
-const { Plugin, PluginSettingTab, Setting, MarkdownView, editorInfoField, debounce, Notice } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, MarkdownView, editorInfoField, debounce, Notice, setIcon } = require("obsidian");
 const { Annotation, EditorSelection, Prec, countColumn } = require("@codemirror/state");
 const { EditorView, ViewPlugin } = require("@codemirror/view");
 const { foldable, foldedRanges, foldEffect, unfoldEffect } = require("@codemirror/language");
@@ -532,8 +532,8 @@ class SiblingFoldSettings extends PluginSettingTab {
         d.setValue(settings.modifier).onChange(change("modifier"));
       });
     new Setting(this.containerEl).setName("Header buttons").setHeading();
-    const headerToggle = (key, name, master = false) => {
-      new Setting(this.containerEl).setName(name)
+    const headerToggle = (container, key, name, master = false) => {
+      return new Setting(container).setName(name)
         .addToggle(t => t.setValue(settings[key]).onChange(value => {
           change(key)(value);
           this.plugin.refreshButtons();
@@ -541,9 +541,15 @@ class SiblingFoldSettings extends PluginSettingTab {
         }));
     };
     for (const group of buttonGroups) {
-      headerToggle(group.key, `${group.name} buttons`, true);
+      headerToggle(this.containerEl, group.key, `${group.name} buttons`, true);
       if (!settings[group.key]) continue;
-      for (const action of group.actions) headerToggle(action.key, `${group.name} — ${action.name}`);
+      const sub = this.containerEl.createDiv({ cls: "sf-setting-group" });
+      for (const action of group.actions) {
+        const setting = headerToggle(sub, action.key, action.name);
+        const icon = setting.nameEl.createSpan({ cls: "sf-setting-icon" });
+        setting.nameEl.prepend(icon);
+        setIcon(icon, action.icon);
+      }
     }
     new Setting(this.containerEl).setName("Auto-fold rules").setHeading()
       .setDesc("Keep the first n levels unfolded (0 folds all). Absolute counts total tree nesting; relative counts consecutive nesting within each syntax.");
